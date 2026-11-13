@@ -334,6 +334,20 @@ legend{font-size:12px;color:var(--accent);font-weight:700;padding:0 .4rem}
           すでに請求書を作成した回次の予定月は動きません。</p>
       </fieldset>
 
+      <!-- RA インセンティブ（2026-11-12）。対象か・誰が何%か を成約を登録するこの画面で決める。
+           計算と本人への表示は HUB（/ra/incentive）。分母は各回の「紹介料（この回の分）」税抜のみ。 -->
+      <fieldset id="dIncBox"><legend>インセンティブ（RA）</legend>
+        <div class="grid">
+          <div class="f"><label>この案件は</label>
+            <select id="dIncTarget" onchange="incTargetChanged()">
+              <option value="">未判定</option><option value="対象">対象</option><option value="対象外">対象外</option>
+            </select></div>
+        </div>
+        <div id="dIncRows" style="margin-top:.5rem"></div>
+        <p class="hint" id="dIncHint">「対象」にした案件だけ、各回の紹介料（税抜）が入金されたときに料率を掛けて HUB に出ます。
+          配分は合計100%。行政書士費用・航空券代・家具家電費・支度金・出張旅費・登録支援費は分母に入りません。</p>
+      </fieldset>
+
       <fieldset><legend>備考</legend><textarea id="dMemo" rows="2"></textarea></fieldset>
 
       <fieldset id="dInvBox" style="display:none"><legend>この案件の請求</legend><div id="dInvList"></div></fieldset>
@@ -416,6 +430,9 @@ const SUPABASE_KEY = "sb_publishable_3tYolhg4YXEahuNSU6lDbg_duqU3I8U";      // p
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 let INV = [], DEALS = [], COMPANIES = [], WATCH = [], ENTRY = [], OFFER = [], STALL = [], UNPAID = [];
 let LOADERR = {};   // 読み込みに失敗した枠 → 「0件」と描かないための印
+// RA インセンティブ。INC_OK=false のあいだ（MIGRATION_incentive.sql 未実行）は欄を触れなくする。
+// 🚨 無いテーブルを saveDeal の payload に混ぜると案件の保存ごと失敗するので、必ず INC_OK で分岐する。
+let INC_MEMBERS = [], INC_SHARES = [], INC_OK = false;
 let curDeal = null, curInv = null;
 
 /* ===== 小道具 ===== */
@@ -521,6 +538,7 @@ async function loadAll(){
   $("routeList").innerHTML = routes.map(x=>`<option value="${esc(x)}">`).join("");
   const months = [...new Set(INV.map(r=>r.due_month).filter(Boolean))].sort();
   $("fm").innerHTML = `<option value="">請求月：すべて</option>` + months.map(m=>`<option value="${m}">${ym(m)}</option>`).join("");
+  await loadIncentive();      // 失敗しても画面は止めない（中で INC_OK=false にする）
   renderDash(); renderInv(); renderDeals(); renderHist();
 }
 
@@ -858,6 +876,7 @@ function openDeal(id){
   $("dRouteType").value = v.route_type || ""; $("dRouteName").value = v.route_name || "";
   setNum("dFee", v.fee_total); $("dStatus").value = v.status || "進行中";
   $("dCancel").value = v.cancel_reason || ""; $("dMemo").value = v.memo || "";
+  renderIncentive(v);
   for (const [el,k] of [["dOffer","offer_date"],["dImmi","immi_applied_at"],["dCoe","coe_received_at"],
                         ["dPlan","entry_planned_at"],["dActual","entry_actual_at"]]) $(el).value = v[k] || "";
   const invs = curDeal ? INV.filter(r => r.deal_id === curDeal.id).sort((a,b)=>a.seq-b.seq) : [];
@@ -1082,6 +1101,100 @@ async function createDeal(payload){
   return data;
 }
 
+/* ===== RA インセンティブ（2026-11-12） =====
+   対象か・誰が何%か を案件ごとに持つ。金額の計算はここではしない（HUB が毎朝、
+   「入金済」になった請求書の紹介料（税抜）× 料率 × 配分 で出す）。
+   🚨 INC_OK=false（表がまだ無い）のときは、欄を触れなくし、保存にも混ぜない。 */
+async function loadIncentive(){
+  INC_OK = false; INC_MEMBERS = []; INC_SHARES = [];
+  try {
+    const m = await sb.from("billing_incentive_members").select("*").eq("active", true).order("sort_order");
+    if (m.error) throw m.error;
+    const s = await sb.from("billing_incentive_shares").select("deal_id,member,share_pct");
+    if (s.error) throw s.error;
+    INC_MEMBERS = m.data || []; INC_SHARES = s.data || []; INC_OK = true;
+  } catch (e) {
+    console.warn("インセンティブの表が読めません（MIGRATION_incentive.sql 未実行？）:", e.message || e);
+  }
+}
+
+/** 案件を開いたとき。保存済みの対象・配分を欄に戻す */
+function renderIncentive(v){
+  const sel = $("dIncTarget");
+  sel.disabled = !INC_OK;
+  $("dIncHint").textContent = INC_OK
+    ? "「対象」にした案件だけ、各回の紹介料（税抜）が入金されたときに料率を掛けて HUB に出ます。配分は合計100%。行政書士費用・航空券代・家具家電費・支度金・出張旅費・登録支援費は分母に入りません。"
+    : "インセンティブの表がまだ作られていません（MIGRATION_incentive.sql を Supabase で実行してください）。それまでこの欄は保存されません。";
+  sel.value = INC_OK ? (v.incentive_target || "") : "";
+  const rows = (curDeal ? INC_SHARES.filter(x => x.deal_id === curDeal.id) : [])
+               .map(x => ({ member: x.member, pct: Number(x.share_pct) }));
+  incDraw(rows);
+}
+
+function incTargetChanged(){
+  const rows = incRows();
+  // 「対象」に切り替えた直後に行が無ければ1行（100%）を出す。空のまま保存はできない
+  incDraw($("dIncTarget").value === "対象" && !rows.length ? [{ member: "", pct: 100 }] : rows);
+}
+
+/** 画面の行を読む */
+function incRows(){
+  return [...document.querySelectorAll("#dIncRows .inc-row")].map(r => ({
+    member: r.querySelector(".inc-m").value,
+    pct: Number(r.querySelector(".inc-p").value || 0),
+  }));
+}
+
+function incDraw(rows){
+  const box = $("dIncRows");
+  if ($("dIncTarget").value !== "対象") { box.innerHTML = ""; return; }
+  const opts = m => `<option value="">（選ぶ）</option>` +
+    INC_MEMBERS.map(x => `<option value="${esc(x.name)}" ${x.name === m ? "selected" : ""}>${esc(x.name)}（${Number(x.rate_pct)}%）</option>`).join("");
+  const total = rows.reduce((s, r) => s + (Number(r.pct) || 0), 0);
+  box.innerHTML = rows.map((r, i) => `
+    <div class="inc-row" style="display:flex;gap:.5rem;align-items:center;margin:.25rem 0">
+      <select class="inc-m" onchange="incDraw(incRows())" style="min-width:11rem">${opts(r.member)}</select>
+      <input class="inc-p" type="number" min="1" max="100" step="1" value="${r.pct || ""}" oninput="incDraw(incRows())" style="width:5.5rem"> %
+      <button type="button" class="mini" onclick="incRemove(${i})" title="この行を外す">×</button>
+    </div>`).join("") +
+    `<div style="display:flex;gap:.8rem;align-items:center;margin-top:.3rem">
+      <button type="button" class="mini" onclick="incAddRow()">＋ 分け合う人を足す</button>
+      <span class="mono" style="${total === 100 ? "" : "color:var(--amber)"}">合計 ${total}%${total === 100 ? "" : "（100%にしてください）"}</span>
+    </div>`;
+  // 描き直しで失うフォーカスを戻す（数字を打っている途中で跳ねないように）
+}
+function incAddRow(){ incDraw([...incRows(), { member: "", pct: 0 }]); }
+function incRemove(i){ const r = incRows(); r.splice(i, 1); incDraw(r); }
+
+/** 保存前に読み取って検査する。{target, rows} か {error} を返す */
+function incCollect(){
+  if (!INC_OK) return { target: null, rows: [] };
+  const target = $("dIncTarget").value || null;
+  if (target !== "対象") return { target, rows: [] };
+  const rows = incRows();
+  if (!rows.length) return { error: "インセンティブ：分け合う人を1名以上選んでください" };
+  if (rows.some(r => !r.member)) return { error: "インセンティブ：名前が選ばれていない行があります" };
+  if (rows.some(r => !(r.pct > 0))) return { error: "インセンティブ：0% の行があります（外すなら × で消してください）" };
+  if (new Set(rows.map(r => r.member)).size !== rows.length) return { error: "インセンティブ：同じ人が2回選ばれています" };
+  const total = rows.reduce((s, r) => s + r.pct, 0);
+  if (Math.abs(total - 100) > 0.01) return { error: `インセンティブ：配分の合計が ${total}% です。100% にしてください` };
+  return { target, rows };
+}
+
+/** 配分を置き換える（消して入れ直す）。対象でないときは配分を消す */
+async function saveIncentiveShares(dealId, inc){
+  if (!INC_OK) return;
+  const del = await sb.from("billing_incentive_shares").delete().eq("deal_id", dealId);
+  if (del.error) throw new Error("インセンティブの配分を消せません: " + del.error.message);
+  if (inc.target === "対象" && inc.rows.length) {
+    const ins = await sb.from("billing_incentive_shares")
+      .insert(inc.rows.map(r => ({ deal_id: dealId, member: r.member, share_pct: r.pct })));
+    if (ins.error) throw new Error("インセンティブの配分を保存できません: " + ins.error.message);
+  }
+  await sb.from("billing_events").insert({ deal_id: dealId, event_type: "インセンティブ更新", source: "web",
+    payload: { incentive_target: inc.target, shares: inc.rows } });
+}
+
 async function saveDeal(){
   const cname = $("dCompany").value.trim();
   if (!cname) { toast("受入企業は必須です"); return; }
@@ -1109,6 +1222,10 @@ async function saveDeal(){
     coe_received_at: $("dCoe").value || null, entry_planned_at: $("dPlan").value || null,
     entry_actual_at: $("dActual").value || null,
   };
+  // インセンティブ。🚨 列が無いあいだ（INC_OK=false）は payload に入れない（案件の保存ごと落ちる）
+  const inc = incCollect();
+  if (inc.error) { toast(inc.error); return; }
+  if (INC_OK) base.incentive_target = inc.target;
 
   $("dSave").disabled = true;
   try {
@@ -1117,9 +1234,13 @@ async function saveDeal(){
       const { error } = await sb.from("billing_deals").update(payload).eq("id", curDeal.id);
       if (error) throw new Error(error.message);
       await sb.from("billing_events").insert({ deal_id: curDeal.id, event_type: "案件更新", source: "web", payload });
+      await saveIncentiveShares(curDeal.id, inc);
       toast("保存しました");
     } else {
-      for (const p of people) await createDeal({ ...base, ...p });
+      for (const p of people) {
+        const d = await createDeal({ ...base, ...p });
+        await saveIncentiveShares(d.id, inc);     // 一括登録でも全員に同じ配分を付ける
+      }
       toast(people.length > 1 ? `${people.length}名を登録しました` : "保存しました");
     }
     closeModal("dealMask"); await loadAll();

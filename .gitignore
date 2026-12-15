@@ -18,3 +18,5 @@
 !icons/*
 !site.webmanifest
 !MIGRATION_incentive.sql
+!MIGRATION_incentive_close.sql
+!MIGRATION_incentive_close_test.sql

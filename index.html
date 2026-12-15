@@ -433,6 +433,8 @@ let LOADERR = {};   // 読み込みに失敗した枠 → 「0件」と描かな
 // RA インセンティブ。INC_OK=false のあいだ（MIGRATION_incentive.sql 未実行）は欄を触れなくする。
 // 🚨 無いテーブルを saveDeal の payload に混ぜると案件の保存ごと失敗するので、必ず INC_OK で分岐する。
 let INC_MEMBERS = [], INC_SHARES = [], INC_OK = false;
+// 🔒 HUB で月締めした案件（deal_id → 締めた月）。対象・配分を変えられない（DB でも拒否される）。
+let INC_LOCKS = {};
 let curDeal = null, curInv = null;
 
 /* ===== 小道具 ===== */
@@ -1116,13 +1118,27 @@ async function loadIncentive(){
   } catch (e) {
     console.warn("インセンティブの表が読めません（MIGRATION_incentive.sql 未実行？）:", e.message || e);
   }
+  // 🔒 は別に読む。表がまだ無くても（MIGRATION_incentive_close.sql 未実行）ほかは動かす
+  INC_LOCKS = {};
+  try {
+    const l = await sb.from("billing_incentive_locks").select("deal_id,close_ym");
+    if (l.error) throw l.error;
+    for (const x of (l.data || [])) INC_LOCKS[x.deal_id] = x.close_ym;
+  } catch (e) {
+    console.warn("締めの🔒が読めません（MIGRATION_incentive_close.sql 未実行？）:", e.message || e);
+  }
 }
+/** 開いている案件が月締め済みなら、その締め月。でなければ "" */
+function incLocked(){ return (curDeal && INC_LOCKS[curDeal.id]) || ""; }
 
 /** 案件を開いたとき。保存済みの対象・配分を欄に戻す */
 function renderIncentive(v){
   const sel = $("dIncTarget");
-  sel.disabled = !INC_OK;
-  $("dIncHint").textContent = INC_OK
+  const lk = incLocked();
+  sel.disabled = !INC_OK || !!lk;
+  $("dIncHint").textContent = lk
+    ? `🔒 HUB の ${lk}締めで確定済みのため、対象・配分は変更できません（締めた金額は HUB に固定されています）。変更が必要なときは矢部様へ。`
+    : INC_OK
     ? "「対象」にした案件だけ、各回の紹介料（税抜）が入金されたときに料率を掛けて HUB に出ます。配分は合計100%。行政書士費用・航空券代・家具家電費・支度金・出張旅費・登録支援費は分母に入りません。"
     : "インセンティブの表がまだ作られていません（MIGRATION_incentive.sql を Supabase で実行してください）。それまでこの欄は保存されません。";
   sel.value = INC_OK ? (v.incentive_target || "") : "";
@@ -1148,6 +1164,10 @@ function incRows(){
 function incDraw(rows){
   const box = $("dIncRows");
   if ($("dIncTarget").value !== "対象") { box.innerHTML = ""; return; }
+  if (incLocked()) {        // 🔒 締め済み: 読むだけ
+    box.innerHTML = rows.map(r => `<div class="mono" style="margin:.2rem 0">🔒 ${esc(r.member)}　${Number(r.pct)}%</div>`).join("");
+    return;
+  }
   const opts = m => `<option value="">（選ぶ）</option>` +
     INC_MEMBERS.map(x => `<option value="${esc(x.name)}" ${x.name === m ? "selected" : ""}>${esc(x.name)}（${Number(x.rate_pct)}%）</option>`).join("");
   const total = rows.reduce((s, r) => s + (Number(r.pct) || 0), 0);
@@ -1169,6 +1189,7 @@ function incRemove(i){ const r = incRows(); r.splice(i, 1); incDraw(r); }
 /** 保存前に読み取って検査する。{target, rows} か {error} を返す */
 function incCollect(){
   if (!INC_OK) return { target: null, rows: [] };
+  if (incLocked()) return { locked: true, target: null, rows: [] };   // 🔒 触らない
   const target = $("dIncTarget").value || null;
   if (target !== "対象") return { target, rows: [] };
   const rows = incRows();
@@ -1183,7 +1204,7 @@ function incCollect(){
 
 /** 配分を置き換える（消して入れ直す）。対象でないときは配分を消す */
 async function saveIncentiveShares(dealId, inc){
-  if (!INC_OK) return;
+  if (!INC_OK || inc.locked) return;      // 🔒 締め済みの案件は消して入れ直さない
   const del = await sb.from("billing_incentive_shares").delete().eq("deal_id", dealId);
   if (del.error) throw new Error("インセンティブの配分を消せません: " + del.error.message);
   if (inc.target === "対象" && inc.rows.length) {
@@ -1225,7 +1246,7 @@ async function saveDeal(){
   // インセンティブ。🚨 列が無いあいだ（INC_OK=false）は payload に入れない（案件の保存ごと落ちる）
   const inc = incCollect();
   if (inc.error) { toast(inc.error); return; }
-  if (INC_OK) base.incentive_target = inc.target;
+  if (INC_OK && !inc.locked) base.incentive_target = inc.target;
 
   $("dSave").disabled = true;
   try {
@@ -1253,6 +1274,7 @@ async function saveDeal(){
 
 async function deleteDeal(){
   if (!curDeal) return;
+  if (incLocked()) { toast(`🔒 HUB の ${incLocked()}締めで確定済みの案件は削除できません`); return; }
   const name = curDeal.person_name + (curDeal.nickname ? `（${curDeal.nickname}）` : "");
   const co = curDeal.billing_companies?.short_name || curDeal.billing_companies?.name || "";
   const invs = INV.filter(r => r.deal_id === curDeal.id);
